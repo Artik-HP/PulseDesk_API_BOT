@@ -9,7 +9,7 @@ function files(directory) {
     return entry.isDirectory() ? files(target) : /\.(cjs|js)$/.test(entry.name) ? [target] : []
   })
 }
-const targets = ['index.js', ...['src', 'scripts', 'test', 'public'].flatMap(files)]
+const targets = ['index.js', ...['src', 'scripts', 'test', 'public', 'desktop'].flatMap(files)]
 for (const target of targets) {
   const result = spawnSync(process.execPath, ['--check', target], { stdio: 'inherit' })
   if (result.status !== 0) process.exit(result.status || 1)

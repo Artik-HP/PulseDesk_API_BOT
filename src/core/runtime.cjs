@@ -37,7 +37,7 @@ class Runtime {
   async tick() {
     if (!this.store.claimLease(this.owner)) throw new Error('Потеряна блокировка процесса')
     if (Date.now() - this.lastMaintenance > 3600000) { this.store.maintenance(); this.lastMaintenance = Date.now() }
-    for (let n = 0; n < 10; n++) {
+    for (let n = 0; this.bot && n < 10; n++) {
       const update = this.store.nextUpdate()
       if (!update) break
       try { await this.bot.handle(update); this.store.finishUpdate(update.update_id) } catch { this.store.failUpdate(update.update_id) }
@@ -81,6 +81,7 @@ class Runtime {
     this.monitoring.stop()
     this.controller.abort()
     await Promise.allSettled([this.pollTask, this.loopTask, this.aiTask].filter(Boolean))
+    await Promise.allSettled([...this.monitoring.running.values()])
     this.store.releaseLease(this.owner)
   }
 }

@@ -91,7 +91,7 @@ class BotRouter {
         const plugin = [...this.registry.items.values()].find(item => item.command === command && item.fromCommand)
         if (!plugin) { await this.help(chatId); return }
         const monitor = this.monitoring.add({ kind: plugin.id, ...plugin.fromCommand(args) })
-        await this.telegram.sendMessage(chatId, `✓ Добавлено: ${monitor.name}\nID: ${monitor.id.slice(0, 8)}\n${monitor.target}`, menu)
+        await this.telegram.sendMessage(chatId, `✓ Добавлено: ${monitor.name}\nID: ${monitor.id.slice(0, 8)}\n${monitor.target}${monitor.config.maxLatencyMs === undefined ? '' : `\nПорог ответа: ${monitor.config.maxLatencyMs} мс`}`, menu)
       }
     } catch (error) { await this.telegram.sendMessage(chatId, `Не получилось: ${error.message}`, menu) }
   }
@@ -115,7 +115,7 @@ class BotRouter {
   async help(chatId) {
     const modules = [...this.registry.items.values()].map(plugin => `${plugin.command} — ${plugin.title}`).join('\n')
     const ai = `AI-ассистент${this.ai?.enabled ? '' : ' (выключен: нет PULSE_OPENROUTER_API_KEY)'}:\n/ask <вопрос> — спросить о состоянии сервисов\n/report [дней] — отчёт за период\n/scan <адрес> — подобрать проверки для страницы`
-    await this.telegram.sendMessage(chatId, `PulseDesk — контроль сайтов и инцидентов\n\n/status — состояние и ID проверок\n/incidents — открытые инциденты\n/check <ID> — проверить сейчас\n/pause <ID> · /resume <ID>\n/subscribe · /unsubscribe\n\nМодули:\n${modules}\n\n${ai}\n\nПримеры:\n/web https://example.com | Мой сайт\n/watch https://example.com | Оставить заявку | Форма\n/tls https://example.com | SSL сайта\n/ai https://example.com/pricing | Указаны цены и есть форма заявки | Прайс\n\n${this.config.mode === 'demo' ? 'ДЕМО: используются тестовые сервисы и тестовая доставка.' : 'Добавлять проверки могут только разрешённые пользователи.'}`, menu)
+    await this.telegram.sendMessage(chatId, `PulseDesk — контроль сайтов и инцидентов\n\n/status — состояние и ID проверок\n/incidents — открытые инциденты\n/check <ID> — проверить сейчас\n/pause <ID> · /resume <ID>\n/subscribe · /unsubscribe\n\nМодули:\n${modules}\n\n${ai}\n\nПримеры:\n/web https://example.com | Мой сайт\n/web https://example.com | Быстрый сайт | 1000\nТретий параметр /web — порог ответа: 100–10000 мс, необязательно.\n/watch https://example.com | Оставить заявку | Форма\n/json https://example.com/health | /status | "ok" | Статус API\nОжидаемое значение /json — JSON-литерал: "ok", 0, true, false или null.\n/tls https://example.com | SSL сайта\n/ai https://example.com/pricing | Указаны цены и есть форма заявки | Прайс\n\n${this.config.mode === 'demo' ? 'ДЕМО: используются тестовые сервисы и тестовая доставка.' : 'Добавлять проверки могут только разрешённые пользователи.'}`, menu)
   }
 }
 

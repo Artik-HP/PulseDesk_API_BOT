@@ -10,7 +10,7 @@ let apiKey = ''
 let toastTimer
 let refreshing = false
 let currentModuleList = []
-const moduleIcons = { http: '⌁', content: '▣', tls: '♧', 'ai-page': '✦' }
+const moduleIcons = { http: '⌁', content: '▣', json: '{}', tls: '♧', 'ai-page': '✦' }
 const severity = { high: 'срочно', medium: 'средняя срочность', low: 'не срочно' }
 const aiKinds = { incident: '🧠 Разбор инцидента', digest: '📊 Отчёт', ask: '💬 Вопрос', scan: '🔎 Подбор проверок' }
 const aiStates = { pending: ['В очереди', 'neutral'], running: ['Модель думает', 'neutral'], done: ['Готово', 'good'], failed: ['Ошибка', 'bad'], skipped: ['Пропущено', 'bad'] }
@@ -214,7 +214,7 @@ $('#access-form').addEventListener('submit', async event => {
 })
 $('#scenario-button').addEventListener('click', async event => {
   const scenario = $('#scenario-select').value
-  const success = await action(event.currentTarget, '/api/demo/scenario', { scenario }, scenario === 'slow' ? 'Отклик вырос: проверь график' : 'Сценарий выполнен: проверь инциденты и Telegram')
+  const success = await action(event.currentTarget, '/api/demo/scenario', { scenario }, 'Сценарий выполнен: проверь инциденты и Telegram')
   if (success) $('#scenario-state').textContent = `Сценарий: ${$('#scenario-select').selectedOptions[0].textContent.toLowerCase()}`
 })
 $('#restore-button').addEventListener('click', async event => {

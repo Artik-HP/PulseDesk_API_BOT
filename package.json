@@ -1,8 +1,8 @@
 {
   "name": "pulsedesk",
-  "version": "0.1.0",
-  "description": "Modular Telegram operations bot: uptime, content checks, TLS and incident delivery",
-  "main": "index.js",
+  "version": "0.2.0",
+  "description": "PulseDesk — мониторинг HTTPS-сайтов и API для Windows",
+  "main": "desktop/main.cjs",
   "scripts": {
     "dev": "node --watch index.js",
     "start": "node index.js",
@@ -10,12 +10,24 @@
     "check": "node scripts/check.cjs",
     "test": "node --test",
     "verify": "npm run check && npm test",
-    "ai:smoke": "node scripts/ai-smoke.cjs"
+    "ai:smoke": "node scripts/ai-smoke.cjs",
+    "desktop": "electron .",
+    "desktop:probe": "electron desktop/runtime-probe.cjs",
+    "build:windows": "node scripts/build-windows.cjs",
+    "test:desktop": "node scripts/desktop-smoke.cjs"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
-  "engines": { "node": ">=24.0.0 <25" },
+  "engines": {
+    "node": ">=24.0.0 <25"
+  },
   "packageManager": "npm@11.19.0",
-  "dependencies": {}
+  "dependencies": {},
+  "productName": "PulseDesk",
+  "devDependencies": {
+    "electron": "45.3.4",
+    "@electron/packager": "20.3.0",
+    "playwright-core": "1.65.1"
+  }
 }

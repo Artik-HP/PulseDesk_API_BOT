@@ -7,7 +7,7 @@ const { buildDigestData, formatDigest } = require('./digest.cjs')
 const { pageText, fingerprint, clip } = require('./text.cjs')
 
 const dayOf = now => new Date(now).toISOString().slice(0, 10)
-const moduleNames = { http: 'доступность', content: 'контроль фразы', tls: 'SSL-сертификат', 'ai-page': 'AI-проверка смысла' }
+const moduleNames = { http: 'доступность', content: 'контроль фразы', json: 'значение JSON', tls: 'SSL-сертификат', 'ai-page': 'AI-проверка смысла' }
 
 // Monitoring work may spend the whole daily limit; on-demand requests stop at 80%,
 // so a burst of /ask or /scan cannot leave a real outage without an explanation.

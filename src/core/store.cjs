@@ -2,11 +2,20 @@
 
 const { DatabaseSync } = require('node:sqlite')
 const { randomUUID } = require('node:crypto')
-const { mkdirSync } = require('node:fs')
+const { mkdirSync, existsSync } = require('node:fs')
 const path = require('node:path')
 
 class Store {
   constructor(file = ':memory:') {
+    if (file !== ':memory:' && existsSync(file)) {
+      const probe = new DatabaseSync(file, { readOnly: true })
+      try {
+        if (probe.prepare("SELECT name FROM sqlite_master WHERE name='migrations'").get()) {
+          const version = probe.prepare('SELECT MAX(version) AS version FROM migrations').get().version
+          if (version > 3) throw new Error('База создана более новой версией PulseDesk. Используйте совместимую версию; оригинал не изменён.')
+        }
+      } finally { probe.close() }
+    }
     if (file !== ':memory:') mkdirSync(path.dirname(file), { recursive: true })
     this.db = new DatabaseSync(file)
     this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;
@@ -60,6 +69,11 @@ class Store {
         completion_tokens INTEGER NOT NULL DEFAULT 0, cost REAL NOT NULL DEFAULT 0, skipped INTEGER NOT NULL DEFAULT 0);
       CREATE TABLE ai_cache(key TEXT PRIMARY KEY, value TEXT NOT NULL, created_at INTEGER NOT NULL);
     `)
+    this.migrate(3, `CREATE TABLE local_events(
+      id TEXT PRIMARY KEY, dedupe_key TEXT NOT NULL UNIQUE, incident_id TEXT NOT NULL,
+      kind TEXT NOT NULL, payload TEXT NOT NULL, created_at INTEGER NOT NULL,
+      windows_state TEXT NOT NULL DEFAULT 'pending', windows_error TEXT
+    );`)
   }
 
   migrate(version, sql) {
@@ -91,6 +105,8 @@ class Store {
   }
   queue(kind, incident, monitor, now) {
     const payload = JSON.stringify({ incidentId: incident.id, monitorName: monitor.name, summary: incident.summary, openedAt: incident.opened_at, resolvedAt: incident.resolved_at || null })
+    this.db.prepare('INSERT OR IGNORE INTO local_events(id,dedupe_key,incident_id,kind,payload,created_at) VALUES(?,?,?,?,?,?)')
+      .run(randomUUID(), `${incident.id}:${kind}`, incident.id, kind, payload, now)
     const insert = this.db.prepare('INSERT OR IGNORE INTO outbox(id,dedupe_key,chat_id,kind,payload,next_attempt,created_at) VALUES(?,?,?,?,?,?,?)')
     for (const { chat_id } of this.db.prepare('SELECT chat_id FROM subscribers').all()) {
       insert.run(randomUUID(), `${incident.id}:${kind}:${chat_id}`, chat_id, kind, payload, now, now)
@@ -129,8 +145,17 @@ class Store {
     })
   }
   acknowledge(id, actor, now = Date.now()) {
-    return this.db.prepare('UPDATE incidents SET acknowledged_at=?, acknowledged_by=? WHERE id=? AND resolved_at IS NULL AND acknowledged_at IS NULL').run(now, String(actor).slice(0, 80), id).changes > 0
+    return this.transaction(() => {
+      const changed = this.db.prepare('UPDATE incidents SET acknowledged_at=?, acknowledged_by=? WHERE id=? AND resolved_at IS NULL AND acknowledged_at IS NULL').run(now, String(actor).slice(0, 80), id).changes > 0
+      if (changed) {
+        const incident = this.getIncident(id)
+        this.db.prepare('INSERT OR IGNORE INTO local_events(id,dedupe_key,incident_id,kind,payload,created_at,windows_state) VALUES(?,?,?,?,?,?,?)')
+          .run(randomUUID(), `${id}:acknowledged`, id, 'acknowledged', JSON.stringify({ incidentId: id, monitorName: incident.monitor_name, summary: 'Оператор взял инцидент в работу' }), now, 'local')
+      }
+      return changed
+    })
   }
+  events(limit = 200) { return this.db.prepare('SELECT * FROM local_events ORDER BY created_at DESC,rowid DESC LIMIT ?').all(limit).map(row => ({ ...row, payload: JSON.parse(row.payload) })) }
   incidents(limit = 60) { return this.db.prepare('SELECT i.*,m.name AS monitor_name,m.kind FROM incidents i JOIN monitors m ON m.id=i.monitor_id ORDER BY (i.resolved_at IS NOT NULL),i.opened_at DESC LIMIT ?').all(limit).map(incidentRow) }
   getIncident(id) { const row = this.db.prepare('SELECT i.*,m.name AS monitor_name,m.kind FROM incidents i JOIN monitors m ON m.id=i.monitor_id WHERE i.id=?').get(id); return row ? incidentRow(row) : null }
   incidentsSince(from) { return this.db.prepare('SELECT i.*,m.name AS monitor_name,m.kind FROM incidents i JOIN monitors m ON m.id=i.monitor_id WHERE i.opened_at>=? OR i.resolved_at IS NULL OR i.resolved_at>=? ORDER BY i.opened_at').all(from, from).map(incidentRow) }
