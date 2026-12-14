@@ -62,13 +62,33 @@ function pinnedLookup(record) {
   }
 }
 
-async function inspectHttp(target, { timeoutMs = 7000, maxBytes = 512 * 1024, signal } = {}) {
+// Redirects are followed only on request; every hop is re-validated and re-resolved, so a redirect
+// cannot lead to plain HTTP, another port or a private address. Time budget covers the whole chain.
+async function inspectHttp(target, { timeoutMs = 7000, maxBytes = 512 * 1024, signal, method = 'GET', followRedirects = false, maxRedirects = 5 } = {}) {
+  if (!['GET', 'HEAD'].includes(method)) throw new Error('Разрешены только методы GET и HEAD')
   const started = performance.now()
+  let current = target
+  for (let hop = 0; ; hop++) {
+    const remaining = timeoutMs - (performance.now() - started)
+    if (remaining <= 0) throw new Error('Превышено время проверки (7 секунд)')
+    const response = await requestOnce(current, { timeoutMs: remaining, maxBytes, signal, method, started })
+    const location = response.location
+    if (!followRedirects || response.status < 300 || response.status >= 400 || !location) return { ...response, redirects: hop }
+    if (hop >= maxRedirects) throw new Error(`Перенаправлений больше ${maxRedirects}: проверка остановлена`)
+    let next
+    try { next = new URL(location, current) } catch { throw new Error('Перенаправление на некорректный адрес') }
+    next.hash = ''
+    try { validateUrl(next.href) } catch (error) { throw new Error(`Перенаправление отклонено: ${error.message}`) }
+    current = next.href
+  }
+}
+
+async function requestOnce(target, { timeoutMs, maxBytes, signal, method, started }) {
   const { url, record } = await resolvePublic(target)
   return new Promise((resolve, reject) => {
     const request = https.request(url, {
-      method: 'GET', lookup: pinnedLookup(record), agent: false, signal,
-      headers: { 'user-agent': 'PulseDesk/0.1 (+uptime-monitor)', 'accept-encoding': 'identity' },
+      method, lookup: pinnedLookup(record), agent: false, signal,
+      headers: { 'user-agent': 'PulseDesk/0.3 (+uptime-monitor)', 'accept-encoding': 'identity' },
     }, response => {
       const chunks = []
       let size = 0
@@ -80,7 +100,8 @@ async function inspectHttp(target, { timeoutMs = 7000, maxBytes = 512 * 1024, si
       response.on('error', reject)
       response.on('end', () => {
         clearTimeout(timer)
-        resolve({ status: response.statusCode, text: Buffer.concat(chunks).toString('utf8'), latencyMs: Math.round(performance.now() - started) })
+        resolve({ status: response.statusCode, text: Buffer.concat(chunks).toString('utf8'), latencyMs: Math.round(performance.now() - started),
+          location: typeof response.headers.location === 'string' ? response.headers.location : null })
       })
     })
     const timer = setTimeout(() => request.destroy(new Error('Превышено время проверки (7 секунд)')), timeoutMs)

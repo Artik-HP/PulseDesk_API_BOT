@@ -1,6 +1,6 @@
 {
   "name": "pulsedesk",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "PulseDesk — мониторинг HTTPS-сайтов и API для Windows",
   "main": "desktop/main.cjs",
   "scripts": {

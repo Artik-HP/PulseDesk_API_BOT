@@ -188,8 +188,9 @@ test('new plugin can be registered and scheduled without changes to monitoring c
 
 test('history retention bounds checks per monitor', t => {
   const { store, monitor } = fixture(t)
-  for (let i = 0; i < 730; i++) store.recordCheck(monitor.id, { healthy: true, summary: 'OK', latencyMs: 4 }, 2, i)
-  assert.equal(store.db.prepare('SELECT COUNT(*) AS total FROM checks').get().total, 720)
+  // 0.3.0 keeps 3000 raw checks: a full day even at the minimum 30-second interval.
+  for (let i = 0; i < 3010; i++) store.recordCheck(monitor.id, { healthy: true, summary: 'OK', latencyMs: 4 }, 2, i)
+  assert.equal(store.db.prepare('SELECT COUNT(*) AS total FROM checks').get().total, 3000)
 })
 
 test('monitors validate payloads and enforce configured cap', t => {

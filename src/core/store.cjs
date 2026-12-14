@@ -5,6 +5,11 @@ const { randomUUID } = require('node:crypto')
 const { mkdirSync, existsSync } = require('node:fs')
 const path = require('node:path')
 
+const SCHEMA_VERSION = 4
+const RAW_CHECKS_PER_MONITOR = 3000
+// Bucket upper bounds (ms) for an approximate p95 over days whose raw checks were already trimmed.
+const LATENCY_BUCKETS = [50, 100, 150, 200, 300, 400, 500, 750, 1000, 1500, 2000, 3000, 5000, 7500, 10000, Infinity]
+
 class Store {
   constructor(file = ':memory:') {
     if (file !== ':memory:' && existsSync(file)) {
@@ -12,7 +17,7 @@ class Store {
       try {
         if (probe.prepare("SELECT name FROM sqlite_master WHERE name='migrations'").get()) {
           const version = probe.prepare('SELECT MAX(version) AS version FROM migrations').get().version
-          if (version > 3) throw new Error('База создана более новой версией PulseDesk. Используйте совместимую версию; оригинал не изменён.')
+          if (version > SCHEMA_VERSION) throw new Error('База создана более новой версией PulseDesk. Используйте совместимую версию; оригинал не изменён.')
         }
       } finally { probe.close() }
     }
@@ -74,6 +79,24 @@ class Store {
       kind TEXT NOT NULL, payload TEXT NOT NULL, created_at INTEGER NOT NULL,
       windows_state TEXT NOT NULL DEFAULT 'pending', windows_error TEXT
     );`)
+    // 0.3.0: per-monitor threshold and tags, maintenance marks, latency histogram, operator notes, maintenance windows.
+    // Only additive changes: a 0.2.0 database keeps every row, and the desktop service backs the file up first.
+    this.migrate(4, `ALTER TABLE monitors ADD COLUMN failure_threshold INTEGER;
+      ALTER TABLE monitors ADD COLUMN tags TEXT NOT NULL DEFAULT '[]';
+      ALTER TABLE checks ADD COLUMN maintenance INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE daily_stats ADD COLUMN maintenance INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE daily_stats ADD COLUMN latency_hist TEXT NOT NULL DEFAULT '[]';
+      CREATE INDEX checks_by_time ON checks(monitor_id, checked_at);
+      CREATE TABLE incident_notes(
+        id TEXT PRIMARY KEY, incident_id TEXT NOT NULL REFERENCES incidents(id) ON DELETE CASCADE,
+        text TEXT NOT NULL, author TEXT NOT NULL, created_at INTEGER NOT NULL
+      );
+      CREATE INDEX notes_by_incident ON incident_notes(incident_id, created_at);
+      CREATE TABLE maintenance_windows(
+        id TEXT PRIMARY KEY, scope TEXT NOT NULL, ref TEXT NOT NULL, kind TEXT NOT NULL,
+        starts_at INTEGER, ends_at INTEGER, start_minute INTEGER, duration_minutes INTEGER, weekdays TEXT NOT NULL DEFAULT '[]',
+        note TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL
+      );`)
   }
 
   migrate(version, sql) {
@@ -87,15 +110,24 @@ class Store {
   close() { this.db.close() }
   getSetting(key, fallback = null) { const row = this.db.prepare('SELECT value FROM settings WHERE key=?').get(key); return row ? JSON.parse(row.value) : fallback }
   setSetting(key, value) { this.db.prepare('INSERT INTO settings VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key, JSON.stringify(value)) }
-  listMonitors() { return this.db.prepare('SELECT * FROM monitors ORDER BY created_at, rowid').all().map(row => ({ ...row, enabled: Boolean(row.enabled), config: JSON.parse(row.config) })) }
-  getMonitor(id) { return this.listMonitors().find(monitor => monitor.id === id) }
+  listMonitors() { return this.db.prepare('SELECT * FROM monitors ORDER BY created_at, rowid').all().map(monitorRow) }
+  getMonitor(id) { const row = this.db.prepare('SELECT * FROM monitors WHERE id=?').get(id); return row ? monitorRow(row) : undefined }
   addMonitor(input, now = Date.now()) {
     const id = input.id || randomUUID()
-    this.db.prepare('INSERT INTO monitors(id,kind,name,target,config,interval_seconds,created_at) VALUES (?,?,?,?,?,?,?)')
-      .run(id, input.kind, input.name, input.target, JSON.stringify(input.config || {}), input.intervalSeconds, now)
+    this.db.prepare('INSERT INTO monitors(id,kind,name,target,config,interval_seconds,failure_threshold,tags,enabled,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)')
+      .run(id, input.kind, input.name, input.target, JSON.stringify(input.config || {}), input.intervalSeconds, input.failureThreshold ?? null,
+        JSON.stringify(input.tags || []), input.enabled === false ? 0 : 1, now)
+    return this.getMonitor(id)
+  }
+  // Editing keeps the id, so checks, daily stats and incidents stay attached to the monitor.
+  updateMonitor(id, input) {
+    const changed = this.db.prepare('UPDATE monitors SET name=?, target=?, config=?, interval_seconds=?, failure_threshold=?, tags=?, failures=0, next_due=0 WHERE id=?')
+      .run(input.name, input.target, JSON.stringify(input.config || {}), input.intervalSeconds, input.failureThreshold ?? null, JSON.stringify(input.tags || []), id).changes
+    if (!changed) throw new Error('Проверка не найдена')
     return this.getMonitor(id)
   }
   setEnabled(id, enabled) { return this.db.prepare('UPDATE monitors SET enabled=?, next_due=0 WHERE id=?').run(Number(enabled), id).changes > 0 }
+  setEnabledMany(ids, enabled) { return this.transaction(() => ids.reduce((count, id) => count + Number(this.setEnabled(id, enabled)), 0)) }
   subscribe(chatId) { this.db.prepare('INSERT OR IGNORE INTO subscribers VALUES (?,?)').run(String(chatId), Date.now()) }
   unsubscribe(chatId) {
     this.transaction(() => {
@@ -112,24 +144,23 @@ class Store {
       insert.run(randomUUID(), `${incident.id}:${kind}:${chat_id}`, chat_id, kind, payload, now, now)
     }
   }
-  recordCheck(id, result, threshold, now = Date.now()) {
+  recordCheck(id, result, threshold, now = Date.now(), { maintenance = false } = {}) {
     return this.transaction(() => {
       const monitor = this.getMonitor(id)
       if (!monitor) throw new Error('Проверка не найдена')
-      const failures = result.healthy ? 0 : monitor.failures + 1
-      const status = result.healthy ? 'up' : (failures >= threshold ? 'down' : monitor.status)
-      this.db.prepare('INSERT INTO checks(monitor_id,checked_at,healthy,latency_ms,summary,meta) VALUES(?,?,?,?,?,?)')
-        .run(id, now, Number(result.healthy), result.latencyMs ?? null, result.summary.slice(0, 500), JSON.stringify(result.meta || {}))
+      const limit = monitor.failure_threshold ?? threshold
+      // During maintenance a failure is stored, but it neither counts toward the threshold nor opens an incident.
+      const muted = maintenance && !result.healthy
+      const failures = result.healthy ? 0 : muted ? monitor.failures : monitor.failures + 1
+      const status = result.healthy ? 'up' : muted ? monitor.status : (failures >= limit ? 'down' : monitor.status)
+      this.db.prepare('INSERT INTO checks(monitor_id,checked_at,healthy,latency_ms,summary,meta,maintenance) VALUES(?,?,?,?,?,?,?)')
+        .run(id, now, Number(result.healthy), result.latencyMs ?? null, result.summary.slice(0, 500), JSON.stringify(result.meta || {}), Number(maintenance))
       this.db.prepare('UPDATE monitors SET status=?, failures=?, last_checked=?, next_due=?, latency_ms=?, summary=? WHERE id=?')
         .run(status, failures, now, now + monitor.interval_seconds * 1000, result.latencyMs ?? null, result.summary.slice(0, 500), id)
-      const latency = Number.isFinite(result.latencyMs) ? Math.round(result.latencyMs) : null
-      this.db.prepare(`INSERT INTO daily_stats(monitor_id,day,checks,ok,latency_sum,latency_count,latency_max) VALUES(?,?,1,?,?,?,?)
-        ON CONFLICT(monitor_id,day) DO UPDATE SET checks=checks+1, ok=ok+excluded.ok, latency_sum=latency_sum+excluded.latency_sum,
-        latency_count=latency_count+excluded.latency_count, latency_max=MAX(latency_max,excluded.latency_max)`)
-        .run(id, new Date(now).toISOString().slice(0, 10), Number(result.healthy), latency ?? 0, latency === null ? 0 : 1, latency ?? 0)
+      this.recordDaily(id, result, maintenance, now)
       let incident = this.db.prepare('SELECT * FROM incidents WHERE monitor_id=? AND resolved_at IS NULL').get(id)
       let transition = null
-      if (!result.healthy && failures >= threshold && !incident) {
+      if (!result.healthy && !muted && failures >= limit && !incident) {
         incident = { id: randomUUID(), monitor_id: id, opened_at: now, summary: result.summary.slice(0, 500) }
         this.db.prepare('INSERT INTO incidents(id,monitor_id,opened_at,summary) VALUES(?,?,?,?)').run(incident.id, id, now, incident.summary)
         this.queue('opened', incident, monitor, now)
@@ -140,9 +171,68 @@ class Store {
         this.queue('resolved', incident, monitor, now)
         transition = 'resolved'
       }
-      this.db.prepare('DELETE FROM checks WHERE monitor_id=? AND id NOT IN (SELECT id FROM checks WHERE monitor_id=? ORDER BY id DESC LIMIT 720)').run(id, id)
+      // 3000 raw checks cover a full day even at the minimum 30-second interval.
+      this.db.prepare('DELETE FROM checks WHERE monitor_id=? AND id NOT IN (SELECT id FROM checks WHERE monitor_id=? ORDER BY id DESC LIMIT ?)').run(id, id, RAW_CHECKS_PER_MONITOR)
       return { monitor: this.getMonitor(id), incident, transition }
     })
+  }
+  recordDaily(id, result, maintenance, now) {
+    const day = new Date(now).toISOString().slice(0, 10)
+    // Maintenance checks are counted apart so planned work does not lower availability.
+    if (maintenance) {
+      this.db.prepare('INSERT INTO daily_stats(monitor_id,day,maintenance) VALUES(?,?,1) ON CONFLICT(monitor_id,day) DO UPDATE SET maintenance=maintenance+1').run(id, day)
+      return
+    }
+    const latency = Number.isFinite(result.latencyMs) ? Math.round(result.latencyMs) : null
+    const row = this.db.prepare('SELECT latency_hist FROM daily_stats WHERE monitor_id=? AND day=?').get(id, day)
+    const hist = row ? JSON.parse(row.latency_hist) : []
+    if (latency !== null) { const bucket = LATENCY_BUCKETS.findIndex(edge => latency <= edge); hist[bucket] = (hist[bucket] || 0) + 1 }
+    this.db.prepare(`INSERT INTO daily_stats(monitor_id,day,checks,ok,latency_sum,latency_count,latency_max,latency_hist) VALUES(?,?,1,?,?,?,?,?)
+      ON CONFLICT(monitor_id,day) DO UPDATE SET checks=checks+1, ok=ok+excluded.ok, latency_sum=latency_sum+excluded.latency_sum,
+      latency_count=latency_count+excluded.latency_count, latency_max=MAX(latency_max,excluded.latency_max), latency_hist=excluded.latency_hist`)
+      .run(id, day, Number(result.healthy), latency ?? 0, latency === null ? 0 : 1, latency ?? 0, JSON.stringify(Array.from(hist, value => value || 0)))
+  }
+  // Last 24 h come from raw checks (exact p95); 7 and 30 days from daily rollups by UTC day (p95 by histogram bucket).
+  uptime(id, now = Date.now()) {
+    const monitor = this.getMonitor(id)
+    if (!monitor) return null
+    const age = Math.max(1, now - monitor.created_at)
+    const raw = this.db.prepare('SELECT healthy, latency_ms FROM checks WHERE monitor_id=? AND checked_at>? AND maintenance=0').all(id, now - 86400000)
+    const latencies = raw.map(check => check.latency_ms).filter(Number.isFinite).sort((a, b) => a - b)
+    const periods = {
+      day: summarize(raw.length, raw.filter(check => check.healthy).length, latencies.reduce((sum, n) => sum + n, 0), latencies.length,
+        latencies.length ? latencies[Math.ceil(latencies.length * 0.95) - 1] : null, false, coverage(raw.length, monitor.interval_seconds, Math.min(86400000, age))),
+    }
+    for (const [key, days] of [['week', 7], ['month', 30]]) {
+      const from = new Date(now - (days - 1) * 86400000).toISOString().slice(0, 10)
+      const rows = this.db.prepare('SELECT checks, ok, latency_sum, latency_count, latency_hist FROM daily_stats WHERE monitor_id=? AND day>=?').all(id, from)
+      const hist = []
+      for (const row of rows) JSON.parse(row.latency_hist).forEach((count, index) => { hist[index] = (hist[index] || 0) + count })
+      const checks = rows.reduce((sum, row) => sum + row.checks, 0)
+      periods[key] = summarize(checks, rows.reduce((sum, row) => sum + row.ok, 0), rows.reduce((sum, row) => sum + row.latency_sum, 0),
+        rows.reduce((sum, row) => sum + row.latency_count, 0), histogramP95(hist), true, coverage(checks, monitor.interval_seconds, Math.min(days * 86400000, age)))
+    }
+    return periods
+  }
+  addIncidentNote(incidentId, text, author = 'оператор', now = Date.now()) {
+    if (typeof text !== 'string' || !text.trim() || text.trim().length > 500) throw new Error('Заметка: от 1 до 500 символов')
+    if (!this.db.prepare('SELECT 1 FROM incidents WHERE id=?').get(incidentId)) throw new Error('Инцидент не найден')
+    const note = { id: randomUUID(), incident_id: incidentId, text: text.trim(), author: String(author).slice(0, 80), created_at: now }
+    this.db.prepare('INSERT INTO incident_notes(id,incident_id,text,author,created_at) VALUES(?,?,?,?,?)').run(note.id, note.incident_id, note.text, note.author, note.created_at)
+    return note
+  }
+  incidentNotes(incidentId) { return this.db.prepare('SELECT * FROM incident_notes WHERE incident_id=? ORDER BY created_at, rowid').all(incidentId) }
+  maintenanceWindows() { return this.db.prepare('SELECT * FROM maintenance_windows ORDER BY created_at, rowid').all().map(row => ({ ...row, weekdays: JSON.parse(row.weekdays) })) }
+  addMaintenanceWindow(window, now = Date.now()) {
+    const id = randomUUID()
+    this.db.prepare('INSERT INTO maintenance_windows(id,scope,ref,kind,starts_at,ends_at,start_minute,duration_minutes,weekdays,note,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)')
+      .run(id, window.scope, window.ref, window.kind, window.startsAt ?? null, window.endsAt ?? null, window.startMinute ?? null, window.durationMinutes ?? null,
+        JSON.stringify(window.weekdays || []), window.note || '', now)
+    return this.maintenanceWindows().find(item => item.id === id)
+  }
+  removeMaintenanceWindow(id) { return this.db.prepare('DELETE FROM maintenance_windows WHERE id=?').run(id).changes > 0 }
+  allChecks() {
+    return this.db.prepare('SELECT c.checked_at, c.healthy, c.latency_ms, c.summary, c.maintenance, m.name, m.kind, m.target FROM checks c JOIN monitors m ON m.id=c.monitor_id ORDER BY c.checked_at, c.id').all()
   }
   acknowledge(id, actor, now = Date.now()) {
     return this.transaction(() => {
@@ -201,7 +291,7 @@ class Store {
   recordAiSkip(day) { this.db.prepare('INSERT INTO ai_usage(day,skipped) VALUES(?,1) ON CONFLICT(day) DO UPDATE SET skipped=skipped+1').run(day) }
   aiCacheGet(key) { const row = this.db.prepare('SELECT value FROM ai_cache WHERE key=?').get(key); return row ? JSON.parse(row.value) : null }
   aiCacheSet(key, value, now = Date.now()) { this.db.prepare('INSERT INTO ai_cache VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, created_at=excluded.created_at').run(key, JSON.stringify(value), now) }
-  history(id, limit = 48) { return this.db.prepare('SELECT checked_at,healthy,latency_ms,summary FROM checks WHERE monitor_id=? ORDER BY id DESC LIMIT ?').all(id, limit).reverse() }
+  history(id, limit = 48) { return this.db.prepare('SELECT checked_at,healthy,latency_ms,summary,maintenance FROM checks WHERE monitor_id=? ORDER BY id DESC LIMIT ?').all(id, limit).reverse() }
   claimDelivery(now = Date.now()) {
     return this.transaction(() => {
       const item = this.db.prepare("SELECT * FROM outbox WHERE (state='pending' AND next_attempt<=?) OR (state='sending' AND locked_at<?) ORDER BY created_at LIMIT 1").get(now, now - 60000)
@@ -255,5 +345,22 @@ class Store {
 }
 
 function incidentRow(row) { return { ...row, analysis: row.analysis ? JSON.parse(row.analysis) : null } }
+function monitorRow(row) { return { ...row, enabled: Boolean(row.enabled), config: JSON.parse(row.config), tags: JSON.parse(row.tags ?? '[]') } }
+function summarize(checks, ok, latencySum, latencyCount, p95, approximate, measured) {
+  return { checks, uptime: checks ? Math.round(ok / checks * 10000) / 100 : null, avgLatencyMs: latencyCount ? Math.round(latencySum / latencyCount) : null,
+    p95LatencyMs: p95, p95Approximate: approximate && p95 !== null, coverage: measured }
+}
+// Share of the period that was actually measured: a closed app, sleep and pauses lower it instead of counting as uptime.
+function coverage(checks, intervalSeconds, periodMs) { return Math.min(100, Math.round(checks * intervalSeconds * 1000 / periodMs * 100)) }
+function histogramP95(hist) {
+  const total = hist.reduce((sum, n) => sum + (n || 0), 0)
+  if (!total) return null
+  let seen = 0
+  for (let index = 0; index < hist.length; index++) {
+    seen += hist[index] || 0
+    if (seen >= total * 0.95) return Number.isFinite(LATENCY_BUCKETS[index]) ? LATENCY_BUCKETS[index] : LATENCY_BUCKETS[index - 1]
+  }
+  return null
+}
 
-module.exports = { Store }
+module.exports = { Store, SCHEMA_VERSION, LATENCY_BUCKETS }
